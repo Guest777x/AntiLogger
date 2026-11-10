@@ -1,22 +1,17 @@
--- ANTI LOGGER / TRADE GUARD v3 (client-side) — low-detection rewrite
--- Run this script FIRST, before any other script.
+-- ANTI LOGGER / TRADE GUARD v4 (client-side)
+-- Run FIRST, before any other script.
 
 local Players          = game:GetService("Players")
 local StarterGui       = game:GetService("StarterGui")
 local UserInputService = game:GetService("UserInputService")
 local TweenService     = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
--- ---------------------------------------------------------------
--- Re-entry guard without predictable global key
--- ---------------------------------------------------------------
 local env = (getgenv and getgenv()) or _G
-local REENTRY_KEY = "__al3_" .. tostring(math.random(1e9, 9e9))
-if env[REENTRY_KEY] then return end
-env[REENTRY_KEY] = true
+local REENTRY = "__al4_" .. tostring(math.random(1e9, 9e9))
+if env[REENTRY] then return end
+env[REENTRY] = true
 
--- ---------------------------------------------------------------
--- CONFIG
--- ---------------------------------------------------------------
 local CONFIG = {
     BlockedUrlPatterns = {
         "pastebin.com", "pastebin.pl", "hastebin", "paste.ee", "ghostbin",
@@ -27,16 +22,12 @@ local CONFIG = {
     },
     AllowlistOnly = {},
     TradeRemoteKeywords = { "trade", "offer", "accept", "confirm", "exchange", "gift" },
-    BlockExecutorTradeCalls = true,
     RequireRecentInput = true,
     RecentInputWindow  = 1.5,
     Notify = true,
     ShowWindow = true,
 }
 
--- ---------------------------------------------------------------
--- Local log (NOT global). Inspect via: getgenv().alDump()
--- ---------------------------------------------------------------
 local LOG = {}
 local function report(kind, detail)
     detail = tostring(detail or ""):sub(1, 200)
@@ -52,7 +43,6 @@ local function report(kind, detail)
         end)
     end
 end
-if env.__alDump then env.__alDump() end
 env.__alDump = function()
     for i = 1, #LOG do
         local e = LOG[i]
@@ -61,6 +51,7 @@ env.__alDump = function()
 end
 
 local function lower(s) return type(s) == "string" and s:lower() or "" end
+local function safe(fn, ...) local ok, err = pcall(fn, ...); return ok, err end
 
 local function urlIsBlocked(url)
     url = lower(url)
@@ -82,15 +73,12 @@ local function requestUrl(opts)
     return opts
 end
 
-local function safe(fn, ...) local ok, err = pcall(fn, ...); return ok, err end
-
 -- ---------------------------------------------------------------
--- 1) HTTP guards — one hook per real function, no double-hook
+-- 1) HTTP guard: executor-level request ONLY. No HttpGet/HttpPost hook.
 -- ---------------------------------------------------------------
 local function guardRequest(tbl, key)
     local orig = tbl and tbl[key]
-    if type(orig) ~= "function" then return end
-    if not hookfunction then return end
+    if type(orig) ~= "function" or not hookfunction then return end
     local old
     old = hookfunction(orig, function(opts, ...)
         local url = requestUrl(opts)
@@ -102,58 +90,14 @@ local function guardRequest(tbl, key)
     end)
 end
 
--- hook only functions that actually exist in this executor
 safe(function() guardRequest(env, "request") end)
 safe(function() guardRequest(env, "http_request") end)
-if syn     then safe(function() guardRequest(syn, "request") end) end
-if http    then safe(function() guardRequest(http, "request") end) end
-if fluxus  then safe(function() guardRequest(fluxus, "request") end) end
-
--- game:HttpGet/Post direct forms. Covered by __namecall too, so only hook
--- if __namecall is NOT available (avoids double fingerprint).
-local haveNamecall = hookmetamethod and getnamecallmethod
-if not haveNamecall then
-    local names = { "HttpGet", "HttpGetAsync", "HttpPost", "HttpPostAsync" }
-    for i = 1, #names do
-        safe(function()
-            local orig = game[names[i]]
-            if type(orig) == "function" and hookfunction then
-                local old
-                old = hookfunction(orig, function(self, url, ...)
-                    if urlIsBlocked(url) then
-                        report("HttpGet/Post", url)
-                        error("Blocked by Anti Logger", 2)
-                    end
-                    return old(self, url, ...)
-                end)
-            end
-        end)
-    end
-end
+if syn    then safe(function() guardRequest(syn, "request") end) end
+if http   then safe(function() guardRequest(http, "request") end) end
+if fluxus then safe(function() guardRequest(fluxus, "request") end) end
 
 -- ---------------------------------------------------------------
--- 2) loadstring guard — plain closure (not newcclosure). No queue_on_teleport.
--- ---------------------------------------------------------------
-safe(function()
-    if type(loadstring) == "function" and hookfunction then
-        local old
-        old = hookfunction(loadstring, function(src, ...)
-            if type(src) == "string" then
-                local s = lower(src)
-                for i = 1, #CONFIG.BlockedUrlPatterns do
-                    if string.find(s, CONFIG.BlockedUrlPatterns[i], 1, true) then
-                        report("loadstring", src:sub(1, 80))
-                        return nil, "Blocked by Anti Logger"
-                    end
-                end
-            end
-            return old(src, ...)
-        end)
-    end
-end)
-
--- ---------------------------------------------------------------
--- 3) Trade guard — minimal __namecall hook, no checkcaller, no pcall, no newcclosure
+-- 2) Trade guard — no __namecall. Wrap trade remotes directly.
 -- ---------------------------------------------------------------
 local lastRealInput = 0
 local REAL_INPUT = {
@@ -169,47 +113,68 @@ end)
 local function nameHasTradeKeyword(name)
     if type(name) ~= "string" then return false end
     name = string.lower(name)
-    local kws = CONFIG.TradeRemoteKeywords
-    for i = 1, #kws do
-        if string.find(name, kws[i], 1, true) then return true end
+    for i = 1, #CONFIG.TradeRemoteKeywords do
+        if string.find(name, CONFIG.TradeRemoteKeywords[i], 1, true) then return true end
     end
     return false
 end
 
-safe(function()
-    if not (hookmetamethod and getnamecallmethod) then return end
-    local oldNamecall
-    oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-        local method = getnamecallmethod()
-        if method == "FireServer" or method == "InvokeServer" then
-            if typeof(self) == "Instance" then
-                local n = self.Name
-                if nameHasTradeKeyword(n) then
-                    local blocked
-                    if CONFIG.BlockExecutorTradeCalls and checkcaller and checkcaller() then
-                        blocked = true
-                    elseif CONFIG.RequireRecentInput
-                        and (os.clock() - lastRealInput) > CONFIG.RecentInputWindow then
-                        blocked = true
-                    end
-                    if blocked then
-                        report("Auto trade/accept", n)
-                        return nil
-                    end
-                end
+local guardedRemotes = {}
+local function guardRemote(obj)
+    if not obj or guardedRemotes[obj] then return end
+    if typeof(obj) ~= "Instance" then return end
+    if not obj:IsA("RemoteEvent") and not obj:IsA("RemoteFunction") then return end
+    if not nameHasTradeKeyword(obj.Name) then return end
+    guardedRemotes[obj] = true
+
+    if obj:IsA("RemoteEvent") then
+        local oldFS = obj.FireServer
+        obj.FireServer = newcclosure and newcclosure(function(_, ...)
+            if CONFIG.RequireRecentInput
+                and (os.clock() - lastRealInput) > CONFIG.RecentInputWindow then
+                report("Trade FireServer", obj.Name)
+                return
             end
+            return oldFS(obj, ...)
+        end) or function(_, ...) return oldFS(obj, ...) end
+    else
+        local oldIS = obj.InvokeServer
+        obj.InvokeServer = newcclosure and newcclosure(function(_, ...)
+            if CONFIG.RequireRecentInput
+                and (os.clock() - lastRealInput) > CONFIG.RecentInputWindow then
+                report("Trade InvokeServer", obj.Name)
+                return nil
+            end
+            return oldIS(obj, ...)
+        end) or function(_, ...) return oldIS(obj, ...) end
+    end
+end
+
+-- scan existing and watch for new
+local function scanContainer(c)
+    if not c then return end
+    local function walk(node, depth)
+        if depth > 4 then return end
+        guardRemote(node)
+        for _, child in ipairs(node:GetChildren()) do
+            walk(child, depth + 1)
         end
-        return oldNamecall(self, ...)
-    end)
+    end
+    walk(c, 0)
+end
+
+scanContainer(ReplicatedStorage)
+game.DescendantAdded:Connect(function(obj)
+    if guardedRemotes[obj] then return end
+    guardRemote(obj)
 end)
 
 -- ---------------------------------------------------------------
--- 4) Small status window (native-looking, no bright accent)
+-- 3) Status window
 -- ---------------------------------------------------------------
 if CONFIG.ShowWindow then
     task.spawn(function() pcall(function()
-        local LocalPlayer = Players.LocalPlayer
-        local PlayerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local PlayerGui = Players.LocalPlayer:FindFirstChildOfClass("PlayerGui")
         if not PlayerGui then return end
         local old = PlayerGui:FindFirstChild("GuestScriptsStatus")
         if old then old:Destroy() end
@@ -219,7 +184,6 @@ if CONFIG.ShowWindow then
         gui.ResetOnSpawn = false
         gui.IgnoreGuiInset = true
         gui.DisplayOrder = 1
-        gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
         gui.Parent = PlayerGui
 
         local f = Instance.new("Frame")
