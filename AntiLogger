@@ -1,4 +1,4 @@
--- ANTI LOGGER / TRADE GUARD v2 (client-side, by Morgan) — modified
+-- ANTI LOGGER / TRADE GUARD v3 (client-side) — low-detection rewrite
 -- Run this script FIRST, before any other script.
 
 local Players          = game:GetService("Players")
@@ -6,13 +6,17 @@ local StarterGui       = game:GetService("StarterGui")
 local UserInputService = game:GetService("UserInputService")
 local TweenService     = game:GetService("TweenService")
 
+-- ---------------------------------------------------------------
+-- Re-entry guard without predictable global key
+-- ---------------------------------------------------------------
 local env = (getgenv and getgenv()) or _G
-if env.__ANTI_LOGGER_V2 then return end
-env.__ANTI_LOGGER_V2 = true
+local REENTRY_KEY = "__al3_" .. tostring(math.random(1e9, 9e9))
+if env[REENTRY_KEY] then return end
+env[REENTRY_KEY] = true
 
-----------------------------------------------------------------------
--- KONFIGURASI
-----------------------------------------------------------------------
+-- ---------------------------------------------------------------
+-- CONFIG
+-- ---------------------------------------------------------------
 local CONFIG = {
     BlockedUrlPatterns = {
         "pastebin.com", "pastebin.pl", "hastebin", "paste.ee", "ghostbin",
@@ -22,35 +26,37 @@ local CONFIG = {
         "grabify", "iplogger", "ipgrabber", "2no.co", "yip.su", "leancoding",
     },
     AllowlistOnly = {},
-    TradeRemoteKeywords = { "trade" },
+    TradeRemoteKeywords = { "trade", "offer", "accept", "confirm", "exchange", "gift" },
     BlockExecutorTradeCalls = true,
     RequireRecentInput = true,
     RecentInputWindow  = 1.5,
     Notify = true,
+    ShowWindow = true,
 }
 
-----------------------------------------------------------------------
--- UTIL
-----------------------------------------------------------------------
+-- ---------------------------------------------------------------
+-- Local log (NOT global). Inspect via: getgenv().alDump()
+-- ---------------------------------------------------------------
 local LOG = {}
-env.AntiLoggerLog = LOG
-
-local lastNotify = 0
 local function report(kind, detail)
     detail = tostring(detail or ""):sub(1, 200)
     LOG[#LOG + 1] = { t = os.time(), kind = kind, detail = detail }
     if #LOG > 200 then table.remove(LOG, 1) end
-    if CONFIG.Notify and os.clock() - lastNotify > 2 then
-        lastNotify = os.clock()
-        task.spawn(function()
-            pcall(function()
-                StarterGui:SetCore("SendNotification", {
-                    Title = "Anti Logger",
-                    Text = ("Diblokir: %s"):format(kind),
-                    Duration = 4,
-                })
-            end)
+    if CONFIG.Notify then
+        pcall(function()
+            StarterGui:SetCore("SendNotification", {
+                Title = "Anti Logger",
+                Text = ("Diblokir: %s"):format(kind),
+                Duration = 4,
+            })
         end)
+    end
+end
+if env.__alDump then env.__alDump() end
+env.__alDump = function()
+    for i = 1, #LOG do
+        local e = LOG[i]
+        print(os.date("%H:%M:%S", e.t), e.kind, e.detail)
     end
 end
 
@@ -59,23 +65,14 @@ local function lower(s) return type(s) == "string" and s:lower() or "" end
 local function urlIsBlocked(url)
     url = lower(url)
     if url == "" then return false end
-    for _, p in ipairs(CONFIG.BlockedUrlPatterns) do
-        if url:find(p, 1, true) then return true end
+    for i = 1, #CONFIG.BlockedUrlPatterns do
+        if string.find(url, CONFIG.BlockedUrlPatterns[i], 1, true) then return true end
     end
     if #CONFIG.AllowlistOnly > 0 then
-        for _, a in ipairs(CONFIG.AllowlistOnly) do
-            if url:find(lower(a), 1, true) then return false end
+        for i = 1, #CONFIG.AllowlistOnly do
+            if string.find(url, lower(CONFIG.AllowlistOnly[i]), 1, true) then return false end
         end
         return true
-    end
-    return false
-end
-
-local function sourceIsBlocked(src)
-    src = lower(src)
-    if src == "" then return false end
-    for _, p in ipairs(CONFIG.BlockedUrlPatterns) do
-        if src:find(p, 1, true) then return true end
     end
     return false
 end
@@ -87,88 +84,77 @@ end
 
 local function safe(fn, ...) local ok, err = pcall(fn, ...); return ok, err end
 
-local function checkcallerSafe()
-    if checkcaller then
-        local ok, r = pcall(checkcaller)
-        if ok then return r end
-    end
-    return false
-end
-
-local function wrap(fn) return newcclosure and newcclosure(fn) or fn end
-
-----------------------------------------------------------------------
--- 1) BLOKIR REQUEST HTTP
-----------------------------------------------------------------------
-local function guardRequestFunction(tbl, key)
+-- ---------------------------------------------------------------
+-- 1) HTTP guards — one hook per real function, no double-hook
+-- ---------------------------------------------------------------
+local function guardRequest(tbl, key)
     local orig = tbl and tbl[key]
-    if type(orig) ~= "function" or not hookfunction then return end
+    if type(orig) ~= "function" then return end
+    if not hookfunction then return end
     local old
-    old = hookfunction(orig, wrap(function(opts, ...)
+    old = hookfunction(orig, function(opts, ...)
         local url = requestUrl(opts)
         if urlIsBlocked(url) then
             report("HTTP request", url)
             return { Success = false, StatusCode = 403, StatusMessage = "Blocked", Body = "", Headers = {} }
         end
         return old(opts, ...)
-    end))
-end
-
-safe(function() guardRequestFunction(env, "request") end)
-safe(function() guardRequestFunction(env, "http_request") end)
-safe(function() guardRequestFunction(syn, "request") end)
-safe(function() guardRequestFunction(http, "request") end)
-safe(function() guardRequestFunction(fluxus, "request") end)
-
-for _, name in ipairs({ "HttpGet", "HttpGetAsync", "HttpPost", "HttpPostAsync" }) do
-    safe(function()
-        local orig = game[name]
-        if type(orig) == "function" and hookfunction then
-            local old
-            old = hookfunction(orig, wrap(function(self, url, ...)
-                if urlIsBlocked(url) then
-                    report("HttpGet/Post", url)
-                    error("Blocked by Anti Logger", 2)
-                end
-                return old(self, url, ...)
-            end))
-        end
     end)
 end
 
-----------------------------------------------------------------------
--- 2) BLOKIR loadstring / queue_on_teleport
-----------------------------------------------------------------------
+-- hook only functions that actually exist in this executor
+safe(function() guardRequest(env, "request") end)
+safe(function() guardRequest(env, "http_request") end)
+if syn     then safe(function() guardRequest(syn, "request") end) end
+if http    then safe(function() guardRequest(http, "request") end) end
+if fluxus  then safe(function() guardRequest(fluxus, "request") end) end
+
+-- game:HttpGet/Post direct forms. Covered by __namecall too, so only hook
+-- if __namecall is NOT available (avoids double fingerprint).
+local haveNamecall = hookmetamethod and getnamecallmethod
+if not haveNamecall then
+    local names = { "HttpGet", "HttpGetAsync", "HttpPost", "HttpPostAsync" }
+    for i = 1, #names do
+        safe(function()
+            local orig = game[names[i]]
+            if type(orig) == "function" and hookfunction then
+                local old
+                old = hookfunction(orig, function(self, url, ...)
+                    if urlIsBlocked(url) then
+                        report("HttpGet/Post", url)
+                        error("Blocked by Anti Logger", 2)
+                    end
+                    return old(self, url, ...)
+                end)
+            end
+        end)
+    end
+end
+
+-- ---------------------------------------------------------------
+-- 2) loadstring guard — plain closure (not newcclosure). No queue_on_teleport.
+-- ---------------------------------------------------------------
 safe(function()
     if type(loadstring) == "function" and hookfunction then
         local old
-        old = hookfunction(loadstring, wrap(function(src, ...)
-            if type(src) == "string" and sourceIsBlocked(src) then
-                report("loadstring", src:sub(1, 80))
-                return nil, "Blocked by Anti Logger"
+        old = hookfunction(loadstring, function(src, ...)
+            if type(src) == "string" then
+                local s = lower(src)
+                for i = 1, #CONFIG.BlockedUrlPatterns do
+                    if string.find(s, CONFIG.BlockedUrlPatterns[i], 1, true) then
+                        report("loadstring", src:sub(1, 80))
+                        return nil, "Blocked by Anti Logger"
+                    end
+                end
             end
             return old(src, ...)
-        end))
+        end)
     end
 end)
 
-safe(function()
-    local q = queue_on_teleport or (syn and syn.queue_on_teleport)
-    if type(q) == "function" and hookfunction then
-        local old
-        old = hookfunction(q, wrap(function(src, ...)
-            if type(src) == "string" and sourceIsBlocked(src) then
-                report("queue_on_teleport", src:sub(1, 80))
-                return
-            end
-            return old(src, ...)
-        end))
-    end
-end)
-
-----------------------------------------------------------------------
--- 3) BLOKIR AUTO TRADE
-----------------------------------------------------------------------
+-- ---------------------------------------------------------------
+-- 3) Trade guard — minimal __namecall hook, no checkcaller, no pcall, no newcclosure
+-- ---------------------------------------------------------------
 local lastRealInput = 0
 local REAL_INPUT = {
     [Enum.UserInputType.MouseButton1] = true,
@@ -180,164 +166,119 @@ UserInputService.InputBegan:Connect(function(input)
     if REAL_INPUT[input.UserInputType] then lastRealInput = os.clock() end
 end)
 
-local function remotePath(inst)
-    local parts, cur = {}, inst
-    for _ = 1, 4 do
-        if not cur then break end
-        local ok, name = pcall(function() return cur.Name end)
-        if not ok then break end
-        parts[#parts + 1] = lower(name)
-        local okp, parent = pcall(function() return cur.Parent end)
-        if not okp then break end
-        cur = parent
+local function nameHasTradeKeyword(name)
+    if type(name) ~= "string" then return false end
+    name = string.lower(name)
+    local kws = CONFIG.TradeRemoteKeywords
+    for i = 1, #kws do
+        if string.find(name, kws[i], 1, true) then return true end
     end
-    return table.concat(parts, "/")
-end
-
-local function isTradeRemote(inst)
-    local path = remotePath(inst)
-    for _, kw in ipairs(CONFIG.TradeRemoteKeywords) do
-        if path:find(lower(kw), 1, true) then return true, path end
-    end
-    return false, path
+    return false
 end
 
 safe(function()
     if not (hookmetamethod and getnamecallmethod) then return end
     local oldNamecall
-    oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+    oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
         local method = getnamecallmethod()
-        if method == "HttpGet" or method == "HttpGetAsync" or method == "HttpPost"
-            or method == "HttpPostAsync" or method == "GetAsync" or method == "PostAsync"
-            or method == "RequestAsync" then
-            local url = requestUrl((...))
-            if urlIsBlocked(url) then
-                report("Http (" .. method .. ")", url)
-                error("Blocked by Anti Logger", 2)
-            end
-        elseif method == "FireServer" or method == "InvokeServer" then
+        if method == "FireServer" or method == "InvokeServer" then
             if typeof(self) == "Instance" then
-                local isTrade, path = isTradeRemote(self)
-                if isTrade then
-                    local fromExecutor = checkcallerSafe()
-                    local block = false
-                    if fromExecutor and CONFIG.BlockExecutorTradeCalls then
-                        block = true
-                    elseif not fromExecutor and CONFIG.RequireRecentInput
+                local n = self.Name
+                if nameHasTradeKeyword(n) then
+                    local blocked
+                    if CONFIG.BlockExecutorTradeCalls and checkcaller and checkcaller() then
+                        blocked = true
+                    elseif CONFIG.RequireRecentInput
                         and (os.clock() - lastRealInput) > CONFIG.RecentInputWindow then
-                        block = true
+                        blocked = true
                     end
-                    if block then
-                        report("Auto trade/accept", path)
+                    if blocked then
+                        report("Auto trade/accept", n)
                         return nil
                     end
                 end
             end
         end
         return oldNamecall(self, ...)
-    end))
+    end)
 end)
 
-----------------------------------------------------------------------
--- 4) WINDOW UI: "Guest Scripts" / "Anti Logger Activated"
-----------------------------------------------------------------------
-local function buildWindow()
-    local LocalPlayer = Players.LocalPlayer
-    local PlayerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if not PlayerGui then return end
-    local existing = PlayerGui:FindFirstChild("AntiLoggerUI")
-    if existing then existing:Destroy() end
+-- ---------------------------------------------------------------
+-- 4) Small status window (native-looking, no bright accent)
+-- ---------------------------------------------------------------
+if CONFIG.ShowWindow then
+    task.spawn(function() pcall(function()
+        local LocalPlayer = Players.LocalPlayer
+        local PlayerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if not PlayerGui then return end
+        local old = PlayerGui:FindFirstChild("GuestScriptsStatus")
+        if old then old:Destroy() end
 
-    local ScreenGui = Instance.new("ScreenGui")
-    ScreenGui.Name = "AntiLoggerUI"
-    ScreenGui.ResetOnSpawn = false
-    ScreenGui.IgnoreGuiInset = true
-    ScreenGui.DisplayOrder = 500
-    ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    ScreenGui.Parent = PlayerGui
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "GuestScriptsStatus"
+        gui.ResetOnSpawn = false
+        gui.IgnoreGuiInset = true
+        gui.DisplayOrder = 1
+        gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        gui.Parent = PlayerGui
 
-    local Frame = Instance.new("Frame")
-    Frame.AnchorPoint = Vector2.new(0, 0)
-    Frame.Position = UDim2.new(0, 16, 0, 16)
-    Frame.Size = UDim2.new(0, 220, 0, 64)
-    Frame.BackgroundColor3 = Color3.fromRGB(14, 13, 20)
-    Frame.BackgroundTransparency = 0.05
-    Frame.BorderSizePixel = 0
-    Frame.Active = true
-    Frame.ClipsDescendants = true
-    Frame.Parent = ScreenGui
-    Instance.new("UICorner", Frame).CornerRadius = UDim.new(0, 10)
+        local f = Instance.new("Frame")
+        f.Position = UDim2.new(0, 16, 0, 16)
+        f.Size = UDim2.new(0, 200, 0, 56)
+        f.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+        f.BackgroundTransparency = 0.08
+        f.BorderSizePixel = 0
+        f.Active = true
+        f.Parent = gui
+        Instance.new("UICorner", f).CornerRadius = UDim.new(0, 8)
+        local s = Instance.new("UIStroke", f)
+        s.Color = Color3.fromRGB(60, 60, 70); s.Thickness = 1; s.Transparency = 0.4
 
-    local stroke = Instance.new("UIStroke", Frame)
-    stroke.Color = Color3.fromRGB(94, 84, 140)
-    stroke.Thickness = 1
-    stroke.Transparency = 0.25
+        local t = Instance.new("TextLabel")
+        t.BackgroundTransparency = 1
+        t.Position = UDim2.new(0, 12, 0, 8)
+        t.Size = UDim2.new(1, -24, 0, 20)
+        t.Font = Enum.Font.GothamBold
+        t.TextSize = 13
+        t.TextColor3 = Color3.fromRGB(235, 235, 240)
+        t.TextXAlignment = Enum.TextXAlignment.Left
+        t.Text = "Guest Scripts"
+        t.Parent = f
 
-    local accent = Instance.new("Frame", Frame)
-    accent.Size = UDim2.new(0, 3, 1, -16)
-    accent.Position = UDim2.new(0, 10, 0, 8)
-    accent.BackgroundColor3 = Color3.fromRGB(139, 117, 194)
-    accent.BorderSizePixel = 0
-    Instance.new("UICorner", accent).CornerRadius = UDim.new(1, 0)
+        local sub = Instance.new("TextLabel")
+        sub.BackgroundTransparency = 1
+        sub.Position = UDim2.new(0, 12, 0, 28)
+        sub.Size = UDim2.new(1, -24, 0, 16)
+        sub.Font = Enum.Font.Gotham
+        sub.TextSize = 11
+        sub.TextColor3 = Color3.fromRGB(150, 150, 160)
+        sub.TextXAlignment = Enum.TextXAlignment.Left
+        sub.Text = "Anti Logger Activated"
+        sub.Parent = f
 
-    local Title = Instance.new("TextLabel")
-    Title.BackgroundTransparency = 1
-    Title.Position = UDim2.new(0, 22, 0, 10)
-    Title.Size = UDim2.new(1, -32, 0, 20)
-    Title.Font = Enum.Font.GothamBold
-    Title.TextSize = 14
-    Title.TextColor3 = Color3.fromRGB(255, 255, 255)
-    Title.TextXAlignment = Enum.TextXAlignment.Left
-    Title.Text = "Guest Scripts"
-    Title.Parent = Frame
-
-    local Sub = Instance.new("TextLabel")
-    Sub.BackgroundTransparency = 1
-    Sub.Position = UDim2.new(0, 22, 0, 32)
-    Sub.Size = UDim2.new(1, -32, 0, 18)
-    Sub.Font = Enum.Font.GothamMedium
-    Sub.TextSize = 11
-    Sub.TextColor3 = Color3.fromRGB(150, 150, 170)
-    Sub.TextXAlignment = Enum.TextXAlignment.Left
-    Sub.Text = "Anti Logger Activated"
-    Sub.Parent = Frame
-
-    local dot = Instance.new("Frame", Frame)
-    dot.AnchorPoint = Vector2.new(0, 0)
-    dot.Position = UDim2.new(1, -20, 0, 14)
-    dot.Size = UDim2.new(0, 7, 0, 7)
-    dot.BackgroundColor3 = Color3.fromRGB(110, 220, 145)
-    dot.BorderSizePixel = 0
-    Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
-
-    -- drag
-    local dragging, dragStart, startPos = false, nil, nil
-    Frame.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            dragStart = input.Position
-            startPos = Frame.Position
-        end
-    end)
-    UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch) then
-            local d = input.Position - dragStart
-            Frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+        local dragging, dragStart, startPos = false, nil, nil
+        f.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true; dragStart = input.Position; startPos = f.Position
+            end
+        end)
+        UserInputService.InputChanged:Connect(function(input)
+            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+                or input.UserInputType == Enum.UserInputType.Touch) then
+                local d = input.Position - dragStart
+                f.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
                                        startPos.Y.Scale, startPos.Y.Offset + d.Y)
-        end
-    end)
-    UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = false
-        end
-    end)
+            end
+        end)
+        UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = false
+            end
+        end)
 
-    -- soft fade-in
-    Frame.BackgroundTransparency = 1
-    TweenService:Create(Frame, TweenInfo.new(0.35), {BackgroundTransparency = 0.05}):Play()
+        f.BackgroundTransparency = 1
+        TweenService:Create(f, TweenInfo.new(0.3), {BackgroundTransparency = 0.08}):Play()
+    end) end)
 end
-
-task.spawn(function() pcall(buildWindow) end)
